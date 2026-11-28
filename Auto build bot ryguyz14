@@ -1,3 +1,9 @@
+game:GetService("StarterGui"):SetCore("SendNotification", {
+    Title = "Welcome",
+    Text = "Hi thanks for using my autobuild for bots have fun with it and i hope you like it is work in Progress",
+    Duration = 10,
+})
+
 local TextChatService = game:GetService("TextChatService")
 
 task.spawn(function()
@@ -20,25 +26,9 @@ local STOP_COMMAND = "!sb"
 
 local COMMANDER_NAMES = { "ryguyz16", "ryguyz14" }
 local COMMANDER_DISPLAYS = { "raisin", "noob" }
-
-local BOT_NAMES = {
-    "Raisin_helper1",
-    "Raisin_helper2",
-    "Raisin_helper3",
-    "Raisin_helper4",
-    "Raisin_helper5",
-    "Raisin_helper6",
-    "Raisin_helper7",
-    "Raisin_helper8",
-    "Raisin_helper9",
-    "Raisin_helper10",
-    "Raisin_helper11",
-    "Raisin_helper12",
-    "Rasin_helper13",
-    "Raisin_helepr14,
-    "Raisin_helper15,
-    "Raisin_helepr16
-}
+local INSTANCE_PREFIX = "Raisin_helper,RaisinsAssistant,Raisinsassistant"
+local BOT_PREFIX = "Raisin_helepr,RaisinsAssistant,Raisinsassistant"
+local BOT_NAME_MARKERS = { "raisin_helper", "raisinsassistant" }
 
 local TOOL_NAMES = { "Build", "Delete", "Paint", "Shape" }
 
@@ -51,11 +41,16 @@ local FLY_SPEED = 1000
 local BUILD_HEIGHT_OFFSET = 10
 local REACH = 30
 local MAX_PLACE_ATTEMPTS = 40
+local PLACE_DELAY = 0.15
 local PAINT_REPEATS = 1
-local RESIZE_TIMEOUT = 0.25
+local RESIZE_TIMEOUT = 0.20
 local SPLIT_CHUNK = 24
 
 local stopRequested = false
+local pendingBuildPosition = nil
+local expectedKeys = {}
+
+local brickKey
 local MAX_LOAD_PASSES = 3
 local POSITION_TOLERANCE = 0.75
 local SIZE_TOLERANCE = 0.25
@@ -64,7 +59,7 @@ local PROTECTED_SAVES = {}
 
 local VERIFY_CHECKS = 2
 local COLOR_TOLERANCE = 0.02
-local BURST_PER_FRAME = 24
+local BURST_PER_FRAME = 9
 local SPLIT_BIG = true
 
 local function safeSendChat(messageText)
@@ -135,16 +130,16 @@ end
 
 local function botIndex(player)
     if not player then return nil end
-    local name = player.Name:lower()
-    local display = player.DisplayName:lower()
-    for i, botName in ipairs(BOT_NAMES) do
-        local b = botName:lower()
-        if name == b or display == b then
-            return i
+    local name = tostring(player.Name or ""):lower()
+    local display = tostring(player.DisplayName or ""):lower()
+    for _, marker in ipairs(BOT_NAME_MARKERS) do
+        if name:find(marker, 1, true) or display:find(marker, 1, true) then
+            return tonumber(name:match(marker .. "(%d+)")) or math.huge
         end
     end
     return nil
 end
+
 
 local function isBot(player)
     return botIndex(player) ~= nil
@@ -409,7 +404,13 @@ local function getBotsInServer()
             table.insert(list, { plr = plr, idx = idx })
         end
     end
-    table.sort(list, function(a, b) return a.idx < b.idx end)
+        table.sort(list, function(a, b)
+        if a.idx == b.idx then
+            return a.plr.Name:lower() < b.plr.Name:lower()
+        end
+        return a.idx < b.idx
+    end)
+
     return list
 end
 
@@ -551,76 +552,88 @@ local function resizeBrick(shapeEvent, position, targetSize, brick, corner)
         return r and r[1] <= 0 and r[2] <= 0 and r[3] <= 0
     end
 
-    local rem = steps()
+        local rem = steps()
     if not rem then return false end
-    local total = math.max(rem[1], 0) + math.max(rem[2], 0) + math.max(rem[3], 0)
 
-    -- fast way: fire every grow at once, then wait for the server to catch up
-    if total > 1 then
-        local b = live()
-        local fired = 0
-        for round = 1, math.max(rem[1], rem[2], rem[3]) do
-            for axis = 1, 3 do
-                if round <= rem[axis] then
-                    pcall(function()
-                        shapeEvent:FireServer(b, faces[axis], position, "increase")
-                    end)
-                    fired = fired + 1
-                    if fired % BURST_PER_FRAME == 0 then
-                        RunService.Heartbeat:Wait()
-                    end
-                end
-            end
-            if stopRequested then return false end
-        end
-
-        local startTime = os.clock()
-        local limit = RESIZE_TIMEOUT + total * 0.02
-        while os.clock() - startTime < limit do
-            RunService.Heartbeat:Wait()
-            if done(steps()) or stopRequested then break end
-        end
-    end
-
-    -- slow way for whatever is still missing: one grow, wait for it, repeat
-    local stuck = 0
-    for _ = 1, 200 do
-        if stopRequested then return false end
-        rem = steps()
-        if not rem then return false end
-        if done(rem) then break end
-
-        local progressed = false
+    -- Grow one axis at a time and wait for confirmation before sending another request.
+    -- This avoids queued shape events overshooting the target size.
+    local requestTimeout = math.clamp(LocalPlayer:GetNetworkPing() * 3 + 0.2, 0.35, 1.2)
+    local stepCount = 0
+    while not done(rem) do
+        if stopRequested or stepCount >= 600 then return false end
         for axis = 1, 3 do
             if rem[axis] > 0 then
                 local b = live()
                 if not b then return false end
-                local oldSize = b.Size
+                local before = rem[axis]
                 pcall(function()
                     shapeEvent:FireServer(b, faces[axis], position, "increase")
                 end)
+
                 local startTime = os.clock()
-                while os.clock() - startTime < RESIZE_TIMEOUT do
+                local progressed = false
+                while os.clock() - startTime < requestTimeout do
                     RunService.Heartbeat:Wait()
-                    local now = live()
-                    if now ~= b or (now and now.Size ~= oldSize) then
+                    if stopRequested then return false end
+                    rem = steps()
+                    if not rem then return false end
+                    if rem[1] < 0 or rem[2] < 0 or rem[3] < 0 then
+                        return false
+                    end
+                    if rem[axis] < before then
                         progressed = true
                         break
                     end
                 end
+                if not progressed then return false end
+                stepCount = stepCount + 1
+            elseif rem[axis] < 0 then
+                return false
             end
         end
-
-        if progressed then
-            stuck = 0
-        else
-            stuck = stuck + 1
-            if stuck >= 3 then break end
+        rem = steps()
+        if not rem or rem[1] < 0 or rem[2] < 0 or rem[3] < 0 then
+            return false
         end
     end
 
-    rem = steps()
-    return rem ~= nil and rem[1] == 0 and rem[2] == 0 and rem[3] == 0
+    return rem[1] == 0 and rem[2] == 0 and rem[3] == 0
+
+end
+
+local function clearOwnObstacles(center, size, tools, flyer, root, returnPosition)
+    local folder = myBrickFolder()
+    if not folder or not tools.delete then return end
+
+    local half = size / 2
+    local blockers = {}
+    for _, part in ipairs(folder:GetDescendants()) do
+        if part:IsA("BasePart") and part.Name == BRICK_NAME then
+            local key = brickKey and brickKey(part.Position, part.Size)
+            if not (key and expectedKeys[key]) then
+                local p, h = part.Position, part.Size / 2
+                local overlaps = math.abs(p.X - center.X) < h.X + half.X
+                    and math.abs(p.Y - center.Y) < h.Y + half.Y
+                    and math.abs(p.Z - center.Z) < h.Z + half.Z
+                if overlaps then
+                    table.insert(blockers, part)
+                end
+            end
+        end
+    end
+
+    for _, part in ipairs(blockers) do
+        if part.Parent and part.Parent:IsDescendantOf(folder) then
+            flyTo(flyer, part.Position + Vector3.new(0, BUILD_HEIGHT_OFFSET, 0))
+            pcall(function()
+                tools.delete:FireServer(part, root.Position)
+            end)
+            task.wait(0.12)
+        end
+    end
+    if #blockers > 0 then
+        flyTo(flyer, returnPosition)
+    end
 end
 
 -- 4x4x4 on the grid = one build call, anything else gets resized
@@ -648,9 +661,10 @@ local function placeBrick(entry, tools, flyer, root)
         mode = needsResize and "detailed nocollide" or "nocollide"
     end
 
-    if ALWAYS_FLY or needsResize or (flyer.pos - placePosition).Magnitude > REACH then
+        if ALWAYS_FLY or needsResize or (flyer.pos - placePosition).Magnitude > REACH then
         flyTo(flyer, placePosition + Vector3.new(0, BUILD_HEIGHT_OFFSET, 0))
     end
+    clearOwnObstacles(center, size, tools, flyer, root, placePosition + Vector3.new(0, BUILD_HEIGHT_OFFSET, 0))
 
     -- catch the exact brick the server makes for us, so we never touch any other brick
     local placed = nil
@@ -668,7 +682,7 @@ local function placeBrick(entry, tools, flyer, root)
     end
     hook()
 
-    local retryDelay = math.max(0.025, LocalPlayer:GetNetworkPing() * 1.5 + 0.015)
+    local retryDelay = math.max(0.04, LocalPlayer:GetNetworkPing() * 2 + 0.03)
     if not canCollide then
         retryDelay = retryDelay * 2
     end
@@ -711,16 +725,23 @@ local function placeBrick(entry, tools, flyer, root)
     if needsResize and size ~= Vector3.new(1, 1, 1) then
         local corner = placePosition - Vector3.new(0.5, 0.5, 0.5)
         local good = resizeBrick(tools.shape, root.Position, size, brick, corner)
-        if not good then
-            -- only now, after it really failed to grow, remove this one brick
+                if not good then
+            -- Remove this exact failed brick before the caller retries the placement.
             if tools.delete and brick.Parent then
-                pcall(function()
-                    tools.delete:FireServer(brick, root.Position)
-                end)
-                task.wait(0.1)
+                for _ = 1, 2 do
+                    pcall(function()
+                        tools.delete:FireServer(brick, root.Position)
+                    end)
+                    local deleteStart = os.clock()
+                    while brick.Parent and os.clock() - deleteStart < 0.6 do
+                        RunService.Heartbeat:Wait()
+                    end
+                    if not brick.Parent then break end
+                end
             end
             return false
         end
+
     end
 
     -- spray goes on last, once the brick is its final size
@@ -738,9 +759,7 @@ end
 local lastBuild = nil
 
 -- every brick the build wants, so repair never deletes a brick that belongs to it
-local expectedKeys = {}
-
-local function brickKey(pos, size)
+brickKey = function(pos, size)
     local d = { size.X, size.Y, size.Z }
     table.sort(d)
     return math.floor(pos.X * 2 + 0.5) .. "," .. math.floor(pos.Y * 2 + 0.5) .. "," .. math.floor(pos.Z * 2 + 0.5)
@@ -949,7 +968,95 @@ local function expandBig(data)
     return out
 end
 
+local function moveBuildToPosition(data, target)
+    if #data == 0 then return data end
+
+    local minX, minY, minZ = math.huge, math.huge, math.huge
+    local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
+    for _, entry in ipairs(data) do
+        minX = math.min(minX, entry[1] - entry[4] / 2)
+        minY = math.min(minY, entry[2] - entry[5] / 2)
+        minZ = math.min(minZ, entry[3] - entry[6] / 2)
+        maxX = math.max(maxX, entry[1] + entry[4] / 2)
+        maxY = math.max(maxY, entry[2] + entry[5] / 2)
+        maxZ = math.max(maxZ, entry[3] + entry[6] / 2)
+    end
+
+    local center = Vector3.new((minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2)
+    local offset = Vector3.new(target.X - center.X, target.Y - minY, target.Z - center.Z)
+    local moved = {}
+    for _, entry in ipairs(data) do
+        local copy = table.clone(entry)
+        copy[1], copy[2], copy[3] = entry[1] + offset.X, entry[2] + offset.Y, entry[3] + offset.Z
+        table.insert(moved, copy)
+    end
+    return moved
+end
+
+local function connectBuildToNearestBrick(data)
+    if #data == 0 then return data, false end
+    local folder = myBrickFolder()
+    if not folder then return data, false end
+
+    local minX, minY, minZ = math.huge, math.huge, math.huge
+    local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
+    for _, entry in ipairs(data) do
+        minX = math.min(minX, entry[1] - entry[4] / 2)
+        minY = math.min(minY, entry[2] - entry[5] / 2)
+        minZ = math.min(minZ, entry[3] - entry[6] / 2)
+        maxX = math.max(maxX, entry[1] + entry[4] / 2)
+        maxY = math.max(maxY, entry[2] + entry[5] / 2)
+        maxZ = math.max(maxZ, entry[3] + entry[6] / 2)
+    end
+
+    local center = Vector3.new((minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2)
+    local half = Vector3.new((maxX - minX) / 2, (maxY - minY) / 2, (maxZ - minZ) / 2)
+    local nearest, nearestDistance = nil, math.huge
+    for _, part in ipairs(folder:GetDescendants()) do
+        if part:IsA("BasePart") and part.Name == BRICK_NAME then
+            local delta = part.Position - center
+            local surfaceDelta = Vector3.new(
+                math.max(math.abs(delta.X) - part.Size.X / 2, 0),
+                math.max(math.abs(delta.Y) - part.Size.Y / 2, 0),
+                math.max(math.abs(delta.Z) - part.Size.Z / 2, 0)
+            )
+            local distance = surfaceDelta.Magnitude
+            if distance < nearestDistance then
+                nearest, nearestDistance = part, distance
+            end
+        end
+    end
+    if not nearest then return data, false end
+
+    local partHalf = nearest.Size / 2
+    local candidates = {
+        Vector3.new(nearest.Position.X + partHalf.X + half.X, nearest.Position.Y, nearest.Position.Z),
+        Vector3.new(nearest.Position.X - partHalf.X - half.X, nearest.Position.Y, nearest.Position.Z),
+        Vector3.new(nearest.Position.X, nearest.Position.Y + partHalf.Y + half.Y, nearest.Position.Z),
+        Vector3.new(nearest.Position.X, nearest.Position.Y - partHalf.Y - half.Y, nearest.Position.Z),
+        Vector3.new(nearest.Position.X, nearest.Position.Y, nearest.Position.Z + partHalf.Z + half.Z),
+        Vector3.new(nearest.Position.X, nearest.Position.Y, nearest.Position.Z - partHalf.Z - half.Z),
+    }
+    local best, bestDistance = candidates[1], math.huge
+    for _, candidate in ipairs(candidates) do
+        local distance = (candidate - center).Magnitude
+        if distance < bestDistance then
+            best, bestDistance = candidate, distance
+        end
+    end
+
+    local offset = best - center
+    local connected = {}
+    for _, entry in ipairs(data) do
+        local copy = table.clone(entry)
+        copy[1], copy[2], copy[3] = entry[1] + offset.X, entry[2] + offset.Y, entry[3] + offset.Z
+        table.insert(connected, copy)
+    end
+    return connected, true
+end
+
 -- repairOnly skips placing and just fixes
+local isLeaderBot
 local function loadBuild(name, presetData, repairOnly)
     if busy then return end
     busy = true
@@ -963,7 +1070,12 @@ local function loadBuild(name, presetData, repairOnly)
             return
         end
 
-        data = expandBig(data)
+                data = expandBig(data)
+                if not repairOnly and pendingBuildPosition then
+            data = moveBuildToPosition(data, pendingBuildPosition)
+            pendingBuildPosition = nil
+        end
+
         table.clear(expectedKeys)
         for _, e in ipairs(data) do
             expectedKeys[brickKey(Vector3.new(e[1], e[2], e[3]), Vector3.new(e[4], e[5], e[6]))] = true
@@ -1013,9 +1125,10 @@ local function loadBuild(name, presetData, repairOnly)
                 if not success and not stopRequested then
                     success = placeBrick(entry, tools, flyer, root)
                 end
-                if success then
+                                if success then
                     placed = placed + 1
                     placedThisPass = placedThisPass + 1
+                    task.wait(PLACE_DELAY)
                 end
             end
 
@@ -1103,18 +1216,25 @@ local function round2(n)
 end
 
 local function saveBuild(name, ownerAccountName)
-    local ownerName = ownerAccountName and ownerAccountName:lower() or nil
+    local ownerNames = {}
+    if ownerAccountName:lower() == "bots_and_commanders" then
+        for _, player in ipairs(Players:GetPlayers()) do
+            if isBot(player) or isCommander(player) then
+                ownerNames[player.Name:lower()] = true
+            end
+        end
+    else
+        ownerNames[ownerAccountName:lower()] = true
+    end
+
     local brickName = BRICK_NAME:lower()
     local data = {}
     local root = brickRoot()
 
     local function belongsToOwner(descendant)
-        if not ownerName or ownerName == "all" then
-            return true
-        end
         local parent = descendant.Parent
         while parent and parent ~= root do
-            if parent.Name:lower() == ownerName then
+            if ownerNames[parent.Name:lower()] then
                 return true
             end
             parent = parent.Parent
@@ -1224,7 +1344,7 @@ local function dumpTools()
 end
 
 -- first bot does the talking for mod stuff
-local function isLeaderBot()
+isLeaderBot = function()
     local bots = getBotsInServer()
     return bots[1] ~= nil and bots[1].plr == LocalPlayer
 end
@@ -1490,20 +1610,39 @@ local function createBuildImportUI()
                 saveStatus.Text = "The collision setting must be true or false."
                 return
             end
-            if entry[10] ~= nil and type(entry[10]) ~= "table" then
-                saveStatus.Text = "Brick sprays must be an array."
-                return
+                        if entry[10] ~= nil then
+                if type(entry[10]) ~= "table" then
+                    saveStatus.Text = "Brick sprays must be an array."
+                    return
+                end
+                for _, spray in ipairs(entry[10]) do
+                    if type(spray) ~= "table" or type(spray[1]) ~= "string"
+                        or not Enum.NormalId[spray[1]] or type(spray[2]) ~= "string"
+                        or (spray[3] ~= nil and (type(spray[3]) ~= "string" or not colorFromHex(spray[3]))) then
+                        saveStatus.Text = "Each spray needs a valid face, text, and optional hex color."
+                        return
+                    end
+                end
             end
         end
 
-        safeSendChat("Saving that build")
-        saves[name] = data
+                saves[name] = data
         local writtenToFile = persist(name, data)
-        if writtenToFile then
-            saveStatus.Text = "Saved '" .. name .. "' (" .. #data .. " bricks)."
-        else
-            saveStatus.Text = "Saved for this session, but file saving is unavailable."
+        saveStatus.Text = "Imported '" .. name .. "' (" .. #data .. " bricks). Use !load " .. name .. " to build it."
+        if not writtenToFile then
+            saveStatus.Text = "Imported for this session (file saving unavailable). Use !load " .. name .. " to build it."
         end
+
+        jsonPage.Visible = true
+        namePage.Visible = false
+        jsonBox.Text = ""
+        nameBox.Text = ""
+        status.Text = "Build saved; use !load to start building."
+
+        task.delay(5, function()
+            if saveStatus.Parent then saveStatus.Text = "" end
+        end)
+
     end)
 
     local function refreshAccess()
@@ -1515,7 +1654,558 @@ local function createBuildImportUI()
     end)
 end
 
-task.spawn(createBuildImportUI)
+local function createVoxelConverterUI()
+    local playerGui = LocalPlayer:WaitForChild("PlayerGui")
+    local oldGui = playerGui:FindFirstChild("BuildImportUI")
+    if oldGui then oldGui:Destroy() end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "BuildImportUI"
+    gui.ResetOnSpawn = false
+    gui.Parent = playerGui
+
+    local frame = Instance.new("Frame")
+    frame.Name = "VoxelConverter"
+    frame.Size = UDim2.fromOffset(600, 520)
+    frame.Position = UDim2.new(0, 20, 0.5, -260)
+    frame.BackgroundColor3 = Color3.fromRGB(24, 8, 12)
+    frame.BorderSizePixel = 0
+    frame.Active = true
+    frame.Parent = gui
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 10)
+    corner.Parent = frame
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(255, 25, 55)
+    stroke.Thickness = 3
+    stroke.Parent = frame
+
+    local function addLabel(text, position, size, color)
+        local label = Instance.new("TextLabel")
+        label.BackgroundTransparency = 1
+        label.Position = position
+        label.Size = size
+        label.Font = Enum.Font.SourceSans
+        label.TextSize = 16
+        label.TextColor3 = color or Color3.fromRGB(245, 245, 245)
+        label.TextXAlignment = Enum.TextXAlignment.Left
+        label.Text = text
+        label.Parent = frame
+        return label
+    end
+
+    local function addArea(name, placeholder, position, size, editable)
+        local box = Instance.new("TextBox")
+        box.Name = name
+        box.Position = position
+        box.Size = size
+        box.BackgroundColor3 = Color3.fromRGB(15, 5, 9)
+        box.BorderSizePixel = 0
+        box.ClearTextOnFocus = false
+        box.MultiLine = true
+        box.TextWrapped = false
+        box.TextXAlignment = Enum.TextXAlignment.Left
+        box.TextYAlignment = Enum.TextYAlignment.Top
+        box.Font = Enum.Font.Code
+        box.TextSize = 14
+        box.TextColor3 = Color3.fromRGB(255, 70, 105)
+        box.PlaceholderColor3 = Color3.fromRGB(165, 170, 180)
+        box.PlaceholderText = placeholder
+        box.Text = ""
+        box.TextEditable = editable
+        box.Parent = frame
+        local areaStroke = Instance.new("UIStroke")
+        areaStroke.Color = Color3.fromRGB(255, 25, 55)
+        areaStroke.Thickness = 1
+        areaStroke.Parent = box
+        local areaCorner = Instance.new("UICorner")
+        areaCorner.CornerRadius = UDim.new(0, 6)
+        areaCorner.Parent = box
+        return box
+    end
+
+    addLabel("Raisin JSON → voxel code", UDim2.fromOffset(14, 8), UDim2.new(1, -28, 0, 28), Color3.fromRGB(255, 55, 85))
+    addLabel("Paste Raisin build JSON", UDim2.fromOffset(14, 38), UDim2.new(1, -28, 0, 22))
+    local inputBox = addArea("voxel code", "Paste the voxel code array here", UDim2.fromOffset(14, 62), UDim2.new(1, -28, 0, 160), true)
+    addLabel("Voxel code output", UDim2.fromOffset(14, 230), UDim2.new(1, -28, 0, 22))
+    local outputBox = addArea("VoxelOutput", "Converted voxel code will appear here", UDim2.fromOffset(14, 254), UDim2.new(1, -28, 0, 190), false)
+    local status = addLabel("Ready", UDim2.fromOffset(14, 450), UDim2.new(1, -260, 0, 48), Color3.fromRGB(210, 210, 210))
+    status.TextWrapped = true
+    status.TextYAlignment = Enum.TextYAlignment.Center
+
+    local function addButton(name, text, x, width)
+        local button = Instance.new("TextButton")
+        button.Name = name
+        button.Text = text
+        button.Position = UDim2.new(1, x, 1, -48)
+        button.Size = UDim2.fromOffset(width, 34)
+        button.BackgroundColor3 = Color3.fromRGB(125, 12, 35)
+        button.BorderSizePixel = 0
+        button.Font = Enum.Font.SourceSans
+        button.TextSize = 16
+        button.TextColor3 = Color3.fromRGB(255, 255, 255)
+        button.Parent = frame
+        local buttonCorner = Instance.new("UICorner")
+        buttonCorner.CornerRadius = UDim.new(0, 6)
+        buttonCorner.Parent = button
+        return button
+    end
+
+    local convertButton = addButton("Convert", "Convert", -228, 100)
+    local copyButton = addButton("Copy", "Copy output", -118, 104)
+
+    local materialSymbols = {
+        SmoothPlastic = "!", Plastic = "@", CeramicTiles = "#", Brick = "$",
+        WoodPlanks = "%", Ice = "^", Grass = "&", Sand = "*", Snow = "(",
+        Glass = ")", Wood = "-", Slate = "_", Pebble = "=", Marble = "+",
+        Granite = "[", DiamondPlate = "]", Metal = "{", Asphalt = "}",
+        Concrete = "~", Pavement = "`", Neon = "?",
+    }
+    local shortNames = {
+        smooth = "!", plastic = "@", tiles = "#", bricks = "$", planks = "%",
+        ice = "^", grass = "&", sand = "*", snow = "(", glass = ")", wood = "-",
+        stone = "_", pebble = "=", marble = "+", granite = "[", steel = "]",
+        metal = "{", asphalt = "}", concrete = "~", pavement = "`", neon = "?",
+    }
+    local faceSymbols = { Left = "L", Right = "R", Top = "T", Bottom = "Bo", Front = "F", Back = "Ba" }
+
+    local function cleanHex(hex)
+        if type(hex) ~= "string" then return "FFFFFF" end
+        hex = hex:gsub("^#", ""):upper()
+        if #hex == 3 then hex = hex:gsub(".", function(c) return c .. c end) end
+        if not hex:match("^%x%x%x%x%x%x$") then return "FFFFFF" end
+        return hex
+    end
+
+    local function formatNumber(number)
+        local text = string.format("%.6f", number):gsub("0+$", ""):gsub("%.$", "")
+        if text == "-0" or text == "" then return "0" end
+        return text
+    end
+
+    local converting = false
+    convertButton.MouseButton1Click:Connect(function()
+        if converting then return end
+        converting = true
+        convertButton.Text = "Converting..."
+        status.Text = "Reading JSON..."
+        outputBox.Text = ""
+
+        task.spawn(function()
+            local decodeOK, data = pcall(function()
+                return HttpService:JSONDecode(inputBox.Text)
+            end)
+            if not decodeOK or type(data) ~= "table" then
+                status.Text = "Could not read that as Raisin JSON."
+                convertButton.Text = "Convert"
+                converting = false
+                return
+            end
+
+            local blocks, skippedDecimal, skippedBad, droppedSprays = {}, 0, 0, 0
+            local function validNumber(n)
+                return type(n) == "number" and n == n and math.abs(n) < math.huge
+            end
+            local function isWhole(n)
+                return math.abs(n - math.floor(n + 0.5)) < 0.05
+            end
+
+            for index, entry in ipairs(data) do
+                if type(entry) ~= "table" then
+                    skippedBad = skippedBad + 1
+                else
+                    local x, y, z, sx, sy, sz = entry[1], entry[2], entry[3], entry[4], entry[5], entry[6]
+                    if not (validNumber(x) and validNumber(y) and validNumber(z)
+                        and validNumber(sx) and validNumber(sy) and validNumber(sz)) then
+                        skippedBad = skippedBad + 1
+                    elseif not (isWhole(sx) and isWhole(sy) and isWhole(sz)) then
+                        skippedDecimal = skippedDecimal + 1
+                    else
+                        sx, sy, sz = math.floor(sx + 0.5), math.floor(sy + 0.5), math.floor(sz + 0.5)
+                        if sx < 1 or sy < 1 or sz < 1 then
+                            skippedBad = skippedBad + 1
+                        else
+                            local material = entry[8]
+                            local symbol = materialSymbols[material]
+                                or shortNames[tostring(material or ""):lower()] or "!"
+                            local collision = entry[9] == false and "^" or ""
+                            local sprayParts = {}
+                            if type(entry[10]) == "table" then
+                                for _, spray in ipairs(entry[10]) do
+                                    if type(spray) == "table" then
+                                        local face = faceSymbols[spray[1]]
+                                        local text = tostring(spray[2] or "")
+                                        if face and not text:find('[|\"]') then
+                                            sprayParts[#sprayParts + 1] = face .. '\"' .. text
+                                                .. '\"\"' .. cleanHex(spray[3]) .. '\"'
+                                        else
+                                            droppedSprays = droppedSprays + 1
+                                        end
+                                    else
+                                        droppedSprays = droppedSprays + 1
+                                    end
+                                end
+                            end
+
+                            local block = "|" .. cleanHex(entry[7]) .. symbol .. collision
+                                .. sx .. "," .. sy .. "," .. sz .. "."
+                                .. formatNumber(x) .. "," .. formatNumber(y) .. "," .. formatNumber(z)
+                            if #sprayParts > 0 then
+                                block = block .. "." .. table.concat(sprayParts, "..")
+                            end
+                            blocks[#blocks + 1] = block .. ".|"
+                        end
+                    end
+                end
+
+                if index % 2000 == 0 then
+                    status.Text = "Converted " .. index .. " / " .. #data .. " rows..."
+                    task.wait()
+                end
+            end
+
+            local result = table.concat(blocks)
+            outputBox.Text = result
+            local copied, saved = false, false
+            pcall(function()
+                if setclipboard then
+                    setclipboard(result)
+                    copied = true
+                end
+            end)
+            pcall(function()
+                if writefile then
+                    writefile("agarv_build.txt", result)
+                    saved = true
+                end
+            end)
+
+            status.Text = "Converted " .. #blocks .. " blocks"
+                .. (skippedBad > 0 and (", skipped " .. skippedBad .. " invalid") or "")
+                .. (skippedDecimal > 0 and (", skipped " .. skippedDecimal .. " decimal-size") or "")
+                .. (droppedSprays > 0 and (", dropped " .. droppedSprays .. " invalid sprays") or "")
+                .. (copied and "; copied" or "") .. (saved and "; saved agarv_build.txt" or "")
+            convertButton.Text = "Convert"
+            converting = false
+        end)
+    end)
+
+    copyButton.MouseButton1Click:Connect(function()
+        local ok = pcall(function()
+            if not setclipboard then error("clipboard unavailable") end
+            setclipboard(outputBox.Text)
+        end)
+        status.Text = ok and "Voxel code copied to clipboard." or "Clipboard copy is unavailable."
+    end)
+end
+
+local function createVoxelPasterUI()
+    local playerGui = LocalPlayer:WaitForChild("PlayerGui")
+    local oldGui = playerGui:FindFirstChild("VoxelPasterUI")
+    if oldGui then oldGui:Destroy() end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "VoxelPasterUI"
+    gui.ResetOnSpawn = false
+    local function isPasterLeader()
+        if not isBot(LocalPlayer) or isCommander(LocalPlayer) then return false end
+        local bots = getBotsInServer()
+        return bots[1] ~= nil and bots[1].plr == LocalPlayer
+    end
+    gui.Enabled = isPasterLeader()
+    gui.Parent = playerGui
+
+    local frame = Instance.new("Frame")
+    frame.Name = "Paster"
+    frame.Size = UDim2.fromOffset(560, 500)
+    frame.Position = UDim2.new(0, 640, 0.5, -250)
+    frame.BackgroundColor3 = Color3.fromRGB(24, 8, 12)
+    frame.BorderSizePixel = 0
+    frame.Parent = gui
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 10)
+    corner.Parent = frame
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(255, 25, 55)
+    stroke.Thickness = 3
+    stroke.Parent = frame
+
+    local function addLabel(text, position, size)
+        local label = Instance.new("TextLabel")
+        label.BackgroundTransparency = 1
+        label.Position = position
+        label.Size = size
+        label.Font = Enum.Font.SourceSans
+        label.TextSize = 16
+        label.TextColor3 = Color3.fromRGB(245, 245, 245)
+        label.TextXAlignment = Enum.TextXAlignment.Left
+        label.Text = text
+        label.Parent = frame
+        return label
+    end
+
+    local function addBox(name, placeholder, position, size, editable)
+        local box = Instance.new("TextBox")
+        box.Name = name
+        box.Position = position
+        box.Size = size
+        box.BackgroundColor3 = Color3.fromRGB(15, 5, 9)
+        box.BorderSizePixel = 0
+        box.ClearTextOnFocus = false
+        box.MultiLine = true
+        box.TextWrapped = false
+        box.TextXAlignment = Enum.TextXAlignment.Left
+        box.TextYAlignment = Enum.TextYAlignment.Top
+        box.Font = Enum.Font.Code
+        box.TextSize = 14
+        box.TextColor3 = Color3.fromRGB(255, 70, 105)
+        box.PlaceholderText = placeholder
+        box.Text = ""
+        box.TextEditable = editable
+        box.Parent = frame
+        local boxStroke = Instance.new("UIStroke")
+        boxStroke.Color = Color3.fromRGB(255, 25, 55)
+        boxStroke.Thickness = 1
+        boxStroke.Parent = box
+        local boxCorner = Instance.new("UICorner")
+        boxCorner.CornerRadius = UDim.new(0, 6)
+        boxCorner.Parent = box
+        return box
+    end
+
+    addLabel("Voxel code → saved build", UDim2.fromOffset(14, 10), UDim2.new(1, -28, 0, 26))
+    addLabel("Paste voxel code", UDim2.fromOffset(14, 42), UDim2.new(1, -28, 0, 20))
+
+    local inputScroll = Instance.new("ScrollingFrame")
+    inputScroll.Name = "VoxelCodeScroll"
+    inputScroll.Position = UDim2.fromOffset(14, 64)
+    inputScroll.Size = UDim2.new(1, -28, 0, 210)
+    inputScroll.BackgroundColor3 = Color3.fromRGB(15, 5, 9)
+    inputScroll.BorderSizePixel = 0
+    inputScroll.ScrollBarThickness = 8
+    inputScroll.ScrollingDirection = Enum.ScrollingDirection.Y
+    inputScroll.CanvasSize = UDim2.new(0, 0, 0, 210)
+    inputScroll.Parent = frame
+    local inputStroke = Instance.new("UIStroke")
+    inputStroke.Color = Color3.fromRGB(255, 25, 55)
+    inputStroke.Thickness = 1
+    inputStroke.Parent = inputScroll
+    local inputCorner = Instance.new("UICorner")
+    inputCorner.CornerRadius = UDim.new(0, 6)
+    inputCorner.Parent = inputScroll
+
+    local input = Instance.new("TextBox")
+    input.Name = "VoxelCode"
+    input.Position = UDim2.fromOffset(6, 6)
+    input.Size = UDim2.new(1, -12, 0, 198)
+    input.BackgroundTransparency = 1
+    input.BorderSizePixel = 0
+    input.ClearTextOnFocus = false
+    input.MultiLine = true
+    input.TextWrapped = true
+    input.TextXAlignment = Enum.TextXAlignment.Left
+    input.TextYAlignment = Enum.TextYAlignment.Top
+    input.Font = Enum.Font.Code
+    input.TextSize = 14
+    input.TextColor3 = Color3.fromRGB(255, 70, 105)
+    input.PlaceholderColor3 = Color3.fromRGB(165, 170, 180)
+    input.PlaceholderText = "Paste voxel code here"
+    input.Text = ""
+    input.Parent = inputScroll
+
+    local function resizeVoxelInput()
+        task.defer(function()
+            if not input.Parent then return end
+            local height = math.max(198, input.TextBounds.Y + 16)
+            input.Size = UDim2.new(1, -12, 0, height)
+            inputScroll.CanvasSize = UDim2.new(0, 0, 0, height + 12)
+        end)
+    end
+    input:GetPropertyChangedSignal("Text"):Connect(resizeVoxelInput)
+    input:GetPropertyChangedSignal("TextBounds"):Connect(resizeVoxelInput)
+
+    addLabel("Build name", UDim2.fromOffset(14, 286), UDim2.new(0, 100, 0, 24))
+    local nameBox = Instance.new("TextBox")
+    nameBox.Name = "BuildName"
+    nameBox.Position = UDim2.fromOffset(110, 282)
+    nameBox.Size = UDim2.new(1, -124, 0, 30)
+    nameBox.BackgroundColor3 = Color3.fromRGB(15, 5, 9)
+    nameBox.BorderSizePixel = 0
+    nameBox.ClearTextOnFocus = false
+    nameBox.Font = Enum.Font.SourceSans
+    nameBox.TextSize = 16
+    nameBox.TextColor3 = Color3.fromRGB(255, 70, 105)
+    nameBox.PlaceholderText = "Build name"
+    nameBox.Text = ""
+    nameBox.Parent = frame
+    local nameStroke = Instance.new("UIStroke")
+    nameStroke.Color = Color3.fromRGB(255, 25, 55)
+    nameStroke.Thickness = 1
+    nameStroke.Parent = nameBox
+    local nameCorner = Instance.new("UICorner")
+    nameCorner.CornerRadius = UDim.new(0, 6)
+    nameCorner.Parent = nameBox
+
+    local status = addLabel("Paste voxel code and enter a name.", UDim2.fromOffset(14, 326), UDim2.new(1, -28, 0, 104))
+    status.TextWrapped = true
+    status.TextYAlignment = Enum.TextYAlignment.Top
+
+    local decodeButton = Instance.new("TextButton")
+    decodeButton.Name = "Decode"
+    decodeButton.Text = "Decode"
+    decodeButton.Position = UDim2.new(1, -184, 1, -48)
+    decodeButton.Size = UDim2.fromOffset(90, 34)
+    decodeButton.BackgroundColor3 = Color3.fromRGB(125, 12, 35)
+    decodeButton.BorderSizePixel = 0
+    decodeButton.Font = Enum.Font.SourceSans
+    decodeButton.TextSize = 16
+    decodeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+    decodeButton.Parent = frame
+
+    local copyButton = Instance.new("TextButton")
+    copyButton.Name = "CopyJSON"
+    copyButton.Text = "Copy JSON"
+    copyButton.Position = UDim2.new(1, -86, 1, -48)
+    copyButton.Size = UDim2.fromOffset(72, 34)
+    copyButton.BackgroundColor3 = Color3.fromRGB(125, 12, 35)
+    copyButton.BorderSizePixel = 0
+    copyButton.Font = Enum.Font.SourceSans
+    copyButton.TextSize = 14
+    copyButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+    copyButton.Parent = frame
+
+    local faceNames = { L = "Left", R = "Right", T = "Top", Bo = "Bottom", F = "Front", Ba = "Back" }
+    local symbolMaterials = {
+        ["!"] = "SmoothPlastic", ["@"] = "Plastic", ["#"] = "CeramicTiles", ["$"] = "Brick",
+        ["%"] = "WoodPlanks", ["^"] = "Ice", ["&"] = "Grass", ["*"] = "Sand",
+        ["("] = "Snow", [")"] = "Glass", ["-"] = "Wood", ["_"] = "Slate",
+        ["="] = "Pebble", ["+"] = "Marble", ["["] = "Granite", ["]"] = "DiamondPlate",
+        ["{"] = "Metal", ["}"] = "Asphalt", ["~"] = "Concrete", ["`"] = "Pavement", ["?"] = "Neon",
+    }
+
+    local function decodeVoxelCode(code)
+        local builds = {}
+        local blockCount = 0
+
+        for body in code:gmatch("|(.-)|") do
+            if body ~= "" then
+                local hex, rest = body:match("^(%x%x%x%x%x%x)(.+)$")
+                if not hex or #rest < 2 then
+                    return nil, "A voxel block has an invalid color or material."
+                end
+
+                local material = symbolMaterials[rest:sub(1, 1)]
+                if not material then
+                    return nil, "Unknown material symbol in voxel code."
+                end
+
+                local cursor = 2
+                local canCollide = true
+                if rest:sub(cursor, cursor) == "^" then
+                    canCollide = false
+                    cursor = cursor + 1
+                end
+
+                local tail = rest:sub(cursor)
+                local sx, sy, sz, x, y, z, suffix = tail:match(
+                    "^(%d+),(%d+),(%d+)%.([+-]?%d+%.?%d*),([+-]?%d+%.?%d*),([+-]?%d+%.?%d*)(.*)$"
+                )
+                if not sx then
+                    return nil, "A voxel block has invalid size or position values."
+                end
+
+                local sprays = {}
+                if suffix ~= "" then
+                    local sprayText = suffix:match("^%.(.*)%.$")
+                    if sprayText == nil then
+                        return nil, "A voxel block has invalid spray formatting."
+                    end
+
+                    local position = 1
+                    while position <= #sprayText do
+                        local remaining = sprayText:sub(position)
+                        local faceCode, text, sprayHex = remaining:match('^(%a+)"([^"]*)""(%x%x%x%x%x%x)"')
+                        if not faceCode then
+                            return nil, "A spray entry could not be read."
+                        end
+                        local face = faceNames[faceCode]
+                        if not face then
+                            return nil, "Unknown spray face code."
+                        end
+                        table.insert(sprays, { face, text, "#" .. sprayHex:upper() })
+                        local tokenLength = #faceCode + #text + #sprayHex + 4
+                        position = position + tokenLength
+                        if position <= #sprayText then
+                            if sprayText:sub(position, position + 1) ~= ".." then
+                                return nil, "Spray entries must be separated by two dots."
+                            end
+                            position = position + 2
+                        end
+                    end
+                end
+
+                local sizeX, sizeY, sizeZ = tonumber(sx), tonumber(sy), tonumber(sz)
+                if sizeX < 1 or sizeY < 1 or sizeZ < 1 then
+                    return nil, "Voxel block sizes must be positive."
+                end
+                table.insert(builds, {
+                    tonumber(x), tonumber(y), tonumber(z), sizeX, sizeY, sizeZ,
+                    "#" .. hex:upper(), material, canCollide, sprays,
+                })
+                blockCount = blockCount + 1
+            end
+        end
+
+        if blockCount == 0 then
+            return nil, "No voxel blocks were found."
+        end
+        return builds
+    end
+
+    decodeButton.MouseButton1Click:Connect(function()
+        local buildName = cleanName(nameBox.Text)
+        if not buildName then
+            status.Text = "Enter a valid name for this build."
+            return
+        end
+        if input.Text:match("^%s*$") then
+            status.Text = "Paste voxel code first."
+            return
+        end
+
+        status.Text = "Saving build '" .. buildName .. "'..."
+        task.wait()
+        local builds, err = decodeVoxelCode(input.Text)
+        if not builds then
+            status.Text = err
+            return
+        end
+
+        saves[buildName] = builds
+        local writtenToFile = persist(buildName, builds)
+        status.Text = "Saved build '" .. buildName .. "' (" .. #builds .. " blocks). Use !load " .. buildName .. " to build it."
+        if not writtenToFile then
+            status.Text = "Saved build '" .. buildName .. "' for this session only (" .. #builds .. " blocks). Use !load " .. buildName .. " to build it."
+        end
+    end)
+
+    copyButton.MouseButton1Click:Connect(function()
+        status.Text = "This Paster saves builds directly; there is no JSON preview to copy."
+    end)
+
+    local function refreshPasterAccess()
+        gui.Enabled = isPasterLeader()
+    end
+    Players.PlayerAdded:Connect(refreshPasterAccess)
+    Players.PlayerRemoving:Connect(function()
+        task.defer(refreshPasterAccess)
+    end)
+end
+
+task.spawn(createVoxelConverterUI)
+task.spawn(createVoxelPasterUI)
 
 local function findPlayerByQuery(query)
     local prefix, contains
@@ -1626,9 +2316,10 @@ local function startRepair(arg)
 end
 
 local COMMAND_LINES = {
-    "Commands: !load <name> | !save <name> | !save <name> from <player>",
-    "!copy <player> [as <save name>] | !copy all [as <save name>] | !repair | !repair <name> | !sb | !blockcount | !deletesavebuild <name> | !deletesavebuilds all",
+        "Commands: !load <name> | !save <name>",
+    "!copy <player> [as <save name>] or !copy <save name> from <player> (plain !copy creates copy1 - <userId>) | !set to set where to build | !repair | !repair <name> | !sb | !blockcount | !deletesavebuild <name> | !deletesavebuilds all",
     "!mod <name> | !unmod <name> | !mods | !dumptools | !commands",
+
 }
 
 local function sayCommands()
@@ -1656,10 +2347,34 @@ TextChatService.MessageReceived:Connect(function(message)
 
         if not isBot(LocalPlayer) or isCommander(LocalPlayer) then return end
 
-        if text == STOP_COMMAND then
+                if text == STOP_COMMAND then
             if busy then
                 stopRequested = true
             end
+        elseif text == "!set" then
+            local character = sender.Character
+            local root = character and character:FindFirstChild("HumanoidRootPart")
+            if root then
+                local rayParams = RaycastParams.new()
+                rayParams.FilterType = Enum.RaycastFilterType.Exclude
+                rayParams.FilterDescendantsInstances = { character }
+                local ground = workspace:Raycast(
+                    root.Position + Vector3.new(0, 2, 0),
+                    Vector3.new(0, -1000, 0),
+                    rayParams
+                )
+                if ground then
+                    pendingBuildPosition = ground.Position + Vector3.new(0, 0.05, 0)
+                else
+                    pendingBuildPosition = root.Position - Vector3.new(0, 3, 0)
+                end
+                if isLeaderBot() then
+                    safeSendChat("Next build placement set to " .. sender.Name .. "'s position")
+                end
+            elseif isLeaderBot() then
+                safeSendChat(sender.Name .. " needs to be in the game to use !set")
+            end
+        
         elseif text == "!mods" or text:match("^!mod%s+.+$") or text:match("^!unmod%s+.+$") then
             handleModCommand(sender, text)
         elseif text == "!repair" or text:match("^!repair%s+.+$") then
@@ -1675,60 +2390,56 @@ TextChatService.MessageReceived:Connect(function(message)
                         local copyArg = text:match("^!copy%s+(.+)$")
             local saveArg = text:match("^!save%s+(.+)$")
             local loadArg = text:match("^!load%s+(.+)$")
-            if copyArg then
-                local playerQuery, saveNameArg = copyArg:match("^(.-)%s+as%s+(.+)$")
-                playerQuery = playerQuery or copyArg
-                                local query = playerQuery:match("^%s*@?(.-)%s*$")
-                if query == "all" then
-                    local name = cleanName(saveNameArg)
-                    if saveNameArg and not name then
-                        return
-                    end
-                    if not name then
-                        local copyNumber = 1
-                        repeat
-                            name = "copy " .. copyNumber
-                            copyNumber = copyNumber + 1
-                        until not fetchSave(name)
-                    end
-                    saveBuild(name, "all")
-                    return
+                        if copyArg then
+                local nameText, targetText = copyArg:match("^(.-)%s+from%s+(.+)$")
+                local playerQuery, saveNameArg
+                if nameText and targetText then
+                    saveNameArg = nameText
+                    playerQuery = targetText
+                else
+                    playerQuery, saveNameArg = copyArg:match("^(.-)%s+as%s+(.+)$")
+                    playerQuery = playerQuery or copyArg
                 end
 
+                local query = playerQuery:match("^%s*@?(.-)%s*$")
                 local target = findPlayerByQuery(query)
                 if not target then
                     safeSendChat("Player not found: " .. query)
                     return
                 end
 
-                local name = cleanName(saveNameArg or ("copy-" .. target.Name))
+                local name
+                if saveNameArg then
+                    name = cleanName(saveNameArg)
+                else
+                    local copyNumber = 1
+                    repeat
+                        name = cleanName("copy" .. copyNumber .. " - " .. tostring(target.UserId))
+                        copyNumber = copyNumber + 1
+                    until not fetchSave(name)
+                end
                 if name then
                     local total, jsonSaved = saveBuild(name, target.Name)
                     if total > 0 then
-                        safeSendChat("Copying " .. target.Name .. "'s build as '" .. name .. "'")
+                        if isLeaderBot() then
+                            safeSendChat("Copying " .. target.Name .. "'s build as '" .. name .. "'")
+                        end
                         loadBuild(name)
                     else
                         safeSendChat("No bricks to copy for " .. target.Name)
                     end
                 end
-
-            elseif saveArg then
-                local nameText, targetText = saveArg:match("^(.-)%s+from%s+(.+)$")
-                local name = cleanName(nameText or saveArg)
-                local ownerName = sender.Name
-                if name and targetText then
-                    local query = targetText:match("^%s*@?(.-)%s*$")
-                    local target = findPlayerByQuery(query)
-                    ownerName = target and target.Name or query
-                end
-                if name and ownerName ~= "" then
-                                        local total, jsonSaved = saveBuild(name, ownerName)
+                        elseif saveArg then
+                local name = cleanName(saveArg)
+                if name then
+                    local total, jsonSaved = saveBuild(name, "bots_and_commanders")
                     if total > 0 then
-                        safeSendChat("Saved '" .. name .. "' from " .. ownerName .. " (" .. total .. " bricks)")
+                        safeSendChat("Saved bots' and commanders' build '" .. name .. "' (" .. total .. " bricks)")
                     else
-                        safeSendChat("No bricks to save for " .. ownerName)
+                        safeSendChat("No bot or commander bricks to save")
                     end
                 end
+
             elseif loadArg then
                 local name = cleanName(loadArg)
                 if name then
